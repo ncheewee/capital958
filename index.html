@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0a0a">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Capital 95.8">
+  <meta name="description" content="One-tap Capital 95.8FM with a sleep timer">
+  <title>Capital 95.8</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <style>
+    :root {
+      --bg: #0a0a0a;
+      --text: #f5f5f7;
+      --muted: rgba(245, 245, 247, 0.55);
+      --red: #9e1b2a;
+      --btn: #f5f5f7;
+      --btn-ink: #0a0a0a;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      touch-action: manipulation;
+    }
+
+    body {
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: calc(32px + env(safe-area-inset-top)) 24px calc(32px + env(safe-area-inset-bottom));
+    }
+
+    .station {
+      position: absolute;
+      top: calc(28px + env(safe-area-inset-top));
+      left: 0;
+      right: 0;
+      text-align: center;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    main {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 36px;
+    }
+
+    .play {
+      position: relative;
+      width: 168px;
+      height: 168px;
+      border: 0;
+      border-radius: 50%;
+      background: var(--btn);
+      color: var(--btn-ink);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+      transition: transform 0.16s ease, background-color 0.2s ease, color 0.2s ease;
+    }
+
+    .play:active { transform: scale(0.96); }
+
+    .play.is-on {
+      background: var(--red);
+      color: #fff;
+    }
+
+    .play.is-loading::after {
+      content: "";
+      position: absolute;
+      inset: -7px;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      border-top-color: rgba(245, 245, 247, 0.7);
+      animation: spin 0.9s linear infinite;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .play svg {
+      width: 64px;
+      height: 64px;
+      fill: currentColor;
+    }
+
+    .play .icon-stop { display: none; }
+    .play.is-on .icon-play { display: none; }
+    .play.is-on .icon-stop { display: block; }
+
+    .sleep {
+      min-width: 148px;
+      height: 48px;
+      padding: 0 22px;
+      border: 0;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--muted);
+      font: inherit;
+      font-size: 17px;
+      font-weight: 560;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    .sleep:active { background: rgba(255, 255, 255, 0.14); }
+
+    .sleep.is-on {
+      background: rgba(158, 27, 42, 0.28);
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="station">Capital 95.8</div>
+  <main>
+    <button class="play" id="play" type="button" aria-label="Play">
+      <svg class="icon-play" viewBox="0 0 64 64" aria-hidden="true">
+        <path d="M20 10v44l34-22z"/>
+      </svg>
+      <svg class="icon-stop" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="16" y="16" width="32" height="32" rx="4"/>
+      </svg>
+    </button>
+    <button class="sleep" id="sleep" type="button" aria-label="Sleep timer">Sleep</button>
+  </main>
+
+  <script>
+    const STREAM = "https://playerservices.streamtheworld.com/api/livestream-redirect/CAPITAL958FM_PREM.aac";
+    const SLEEP_MINUTES = [15, 30, 60];
+    const FADE_MS = 45000;
+    const RECONNECT_MS = 2500;
+    const STALL_MS = 8000;
+
+    const playBtn = document.getElementById("play");
+    const sleepBtn = document.getElementById("sleep");
+
+    let audio = null;
+    let ctx = null;
+    let gain = null;
+    let canFade = false;
+    let useCors = true;
+    let corsFailed = false;
+
+    let wantPlay = false;
+    let connecting = false;
+    let fading = false;
+
+    let sleepIndex = -1;
+    let timerEndsAt = 0;
+    let fadeTimer = 0;
+    let uiTimer = 0;
+    let reconnectTimer = 0;
+    let stallTimer = 0;
+
+    function iconUrl(path) {
+      return new URL(path, location.href).href;
+    }
+
+    function formatRemain(ms) {
+      const total = Math.max(0, Math.ceil(ms / 1000));
+      const m = Math.floor(total / 60);
+      const s = total % 60;
+      return m + ":" + String(s).padStart(2, "0");
+    }
+
+    function setPlayUI(on, loading) {
+      playBtn.classList.toggle("is-on", on);
+      playBtn.classList.toggle("is-loading", !!loading);
+      playBtn.setAttribute("aria-label", on ? "Stop" : "Play");
+    }
+
+    function updateSleepUI() {
+      if (!timerEndsAt) {
+        sleepBtn.textContent = "Sleep";
+        sleepBtn.classList.remove("is-on");
+        sleepBtn.setAttribute("aria-label", "Sleep timer off");
+        return;
+      }
+      const left = timerEndsAt - Date.now();
+      sleepBtn.textContent = formatRemain(left);
+      sleepBtn.classList.add("is-on");
+      sleepBtn.setAttribute("aria-label", "Sleep timer " + sleepBtn.textContent + " remaining");
+    }
+
+    function clearSleepGuards() {
+      clearTimeout(fadeTimer);
+      fadeTimer = 0;
+      clearInterval(uiTimer);
+      uiTimer = 0;
+    }
+
+    function resetGain() {
+      if (!gain) return;
+      try {
+        const now = ctx ? ctx.currentTime : 0;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(1, now);
+      } catch (_) {
+        try { gain.gain.value = 1; } catch (__) {}
+      }
+    }
+
+    function disarmSleep() {
+      clearSleepGuards();
+      sleepIndex = -1;
+      timerEndsAt = 0;
+      fading = false;
+      resetGain();
+      updateSleepUI();
+    }
+
+    function beginFadeAndStop(durationMs) {
+      if (fading) return;
+      fading = true;
+      const ms = Math.max(200, durationMs == null ? FADE_MS : durationMs);
+      clearTimeout(fadeTimer);
+
+      const finish = () => {
+        fading = false;
+        stopPlayback(true);
+      };
+
+      if (canFade && gain && ctx) {
+        try {
+          const g = gain.gain;
+          const now = ctx.currentTime;
+          const seconds = ms / 1000;
+          g.cancelScheduledValues(now);
+          g.setValueAtTime(Math.max(g.value, 0.001), now);
+          g.exponentialRampToValueAtTime(0.0001, now + seconds);
+          fadeTimer = setTimeout(finish, ms);
+          return;
+        } catch (_) {}
+      }
+      finish();
+    }
+
+    function syncSleep() {
+      if (!timerEndsAt) return;
+      const left = timerEndsAt - Date.now();
+      if (left <= 0) {
+        fading = false;
+        stopPlayback(true);
+        return;
+      }
+      if (left <= FADE_MS && !fading) beginFadeAndStop(left);
+      updateSleepUI();
+    }
+
+    function armSleep(minutes) {
+      clearSleepGuards();
+      fading = false;
+      resetGain();
+      if (!minutes) {
+        timerEndsAt = 0;
+        updateSleepUI();
+        return;
+      }
+      const ms = minutes * 60 * 1000;
+      timerEndsAt = Date.now() + ms;
+      fadeTimer = setTimeout(() => beginFadeAndStop(FADE_MS), Math.max(0, ms - FADE_MS));
+      uiTimer = setInterval(syncSleep, 250);
+      updateSleepUI();
+    }
+
+    function cycleSleep() {
+      sleepIndex += 1;
+      if (sleepIndex >= SLEEP_MINUTES.length) {
+        disarmSleep();
+        return;
+      }
+      armSleep(SLEEP_MINUTES[sleepIndex]);
+    }
+
+    function clearReconnect() {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
+      clearTimeout(stallTimer);
+      stallTimer = 0;
+    }
+
+    function scheduleReconnect() {
+      if (!wantPlay || fading || reconnectTimer) return;
+      connecting = true;
+      setPlayUI(true, true);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = 0;
+        startStream(true);
+      }, RECONNECT_MS);
+    }
+
+    function onWaiting() {
+      if (!wantPlay || fading) return;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stallTimer = 0;
+        scheduleReconnect();
+      }, STALL_MS);
+    }
+
+    function onPlaying() {
+      connecting = false;
+      clearTimeout(stallTimer);
+      stallTimer = 0;
+      setPlayUI(true, false);
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
+    }
+
+    function onError() {
+      if (!wantPlay || fading) return;
+      if (useCors && !corsFailed) {
+        corsFailed = true;
+        useCors = false;
+        canFade = false;
+        startStream(true);
+        return;
+      }
+      scheduleReconnect();
+    }
+
+    function onEnded() {
+      if (wantPlay && !fading) scheduleReconnect();
+    }
+
+    function bindAudio(el) {
+      el.addEventListener("error", onError);
+      el.addEventListener("ended", onEnded);
+      el.addEventListener("playing", onPlaying);
+      el.addEventListener("waiting", onWaiting);
+      el.addEventListener("stalled", onWaiting);
+    }
+
+    function teardownAudio() {
+      if (!audio) return;
+      try { audio.pause(); } catch (_) {}
+      audio.removeAttribute("src");
+      try { audio.load(); } catch (_) {}
+      audio = null;
+    }
+
+    async function ensureGraph(el) {
+      canFade = false;
+      gain = null;
+      if (!useCors) return;
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!ctx || ctx.state === "closed") ctx = new AC();
+        if (ctx.state === "suspended") await ctx.resume();
+        const source = ctx.createMediaElementSource(el);
+        gain = ctx.createGain();
+        gain.gain.value = 1;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        canFade = true;
+      } catch (_) {
+        canFade = false;
+        gain = null;
+      }
+    }
+
+    async function startStream(isReconnect) {
+      if (!wantPlay) return;
+      connecting = true;
+      setPlayUI(true, true);
+      clearReconnect();
+
+      if (ctx && ctx.state === "suspended") {
+        try { await ctx.resume(); } catch (_) {}
+      }
+
+      if (!audio || isReconnect) {
+        teardownAudio();
+        audio = new Audio();
+        audio.preload = "auto";
+        audio.playsInline = true;
+        if (useCors) audio.crossOrigin = "anonymous";
+        bindAudio(audio);
+        await ensureGraph(audio);
+      }
+
+      const url = STREAM + (isReconnect ? "?r=" + Date.now() : "");
+      audio.src = url;
+      try {
+        await audio.play();
+      } catch (err) {
+        if (!wantPlay) return;
+        if (useCors && !corsFailed) {
+          corsFailed = true;
+          useCors = false;
+          canFade = false;
+          startStream(true);
+          return;
+        }
+        scheduleReconnect();
+      }
+    }
+
+    function setMediaSession() {
+      if (!("mediaSession" in navigator)) return;
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: "Capital 95.8",
+        artist: "Mediacorp",
+        album: "Live",
+        artwork: [
+          { src: iconUrl("./icons/icon-192.png"), sizes: "192x192", type: "image/png" },
+          { src: iconUrl("./icons/icon-512.png"), sizes: "512x512", type: "image/png" }
+        ]
+      });
+      navigator.mediaSession.setActionHandler("play", () => { if (!wantPlay) togglePlay(); });
+      navigator.mediaSession.setActionHandler("pause", () => { if (wantPlay) stopPlayback(false); });
+      navigator.mediaSession.setActionHandler("stop", () => { if (wantPlay) stopPlayback(false); });
+    }
+
+    function stopPlayback(fromTimer) {
+      wantPlay = false;
+      connecting = false;
+      fading = false;
+      clearReconnect();
+      if (fromTimer) {
+        clearSleepGuards();
+        sleepIndex = -1;
+        timerEndsAt = 0;
+        updateSleepUI();
+      }
+      if (audio) {
+        try { audio.pause(); } catch (_) {}
+        audio.removeAttribute("src");
+        try { audio.load(); } catch (_) {}
+      }
+      resetGain();
+      setPlayUI(false, false);
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
+    }
+
+    function togglePlay() {
+      if (wantPlay) {
+        stopPlayback(false);
+        return;
+      }
+      wantPlay = true;
+      setMediaSession();
+      startStream(false);
+    }
+
+    playBtn.addEventListener("click", togglePlay);
+    sleepBtn.addEventListener("click", cycleSleep);
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") syncSleep();
+    });
+
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js");
+      });
+    }
+  </script>
+</body>
+</html>
